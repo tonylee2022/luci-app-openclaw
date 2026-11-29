@@ -213,6 +213,14 @@ case "${1:-}" in
 		cmd="OPENCLAW_UPDATE_LOCK_HELD=1 /usr/libexec/openclaw-update.sh"
 		start_task /tmp/openclaw-env-upgrade "$cmd"
 		;;
+	env-upgrade-plugins)
+		load_paths
+		find_openclaw_entry >/dev/null || fail "OpenClaw is not installed"
+		id openclaw >/dev/null 2>&1 || fail "The openclaw system user does not exist"
+		# 独立插件更新必须在 Gateway 退出后执行，复用停服和恢复检查。
+		cmd="OPENCLAW_UPDATE_LOCK_HELD=1 /usr/libexec/openclaw-update.sh --plugins-only"
+		start_task /tmp/openclaw-env-upgrade "$cmd"
+		;;
 	env-upgrade-npm)
 		load_paths
 		id openclaw >/dev/null 2>&1 || fail "The openclaw system user does not exist"

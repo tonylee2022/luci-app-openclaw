@@ -1,5 +1,5 @@
 #!/bin/sh
-# 由 procd 管理启停，官方 CLI 负责候选验证、包替换与迁移。
+# 由 procd 管理启停，官方 CLI 负责更新 OpenClaw 核心和插件。
 set -u
 
 oc_update_cli() {
@@ -99,7 +99,7 @@ oc_update_finish() {
 			[ "$update_exit" -ne 0 ] || update_exit=1
 		fi
 	fi
-	# 仅在官方更新实际运行过之后清理；仍持有 LuCI 操作锁。
+	# 仅在核心更新实际运行过之后清理；仍持有 LuCI 操作锁。
 	if [ "${update_attempted:-no}" = yes ]; then
 		oc_update_cleanup || echo "Runtime cleanup warning: recovery and update outcome are preserved" >&2
 	fi
@@ -108,24 +108,18 @@ oc_update_finish() {
 	exit "$update_exit"
 }
 
-oc_update_run() {
-	update_was_running=$(oc_update_running) || return 1
-	case "$update_was_running" in yes|no) ;; *) return 1 ;; esac
-	# 在停服前拒绝未完成或无法确认的回执，减少无效停机。
-	oc_update_receipt || return 1
-	update_before=$(oc_update_cli --version) || return 1
-	echo "Installed before update: $update_before"
+oc_update_stop() {
 	update_restore_needed=yes
 	if ! oc_update_service stop; then
 		echo "Failed to stop OpenClaw; update was not started" >&2
 		return 1
 	fi
-	# procd 的 stop 异步完成，上游预演需要确认网关已释放状态。
+	# procd 异步停服；确认网关退出后再交给更新命令。
 	update_stop_deadline=$(( $(date +%s) + ${OPENCLAW_UPDATE_STOP_WAIT:-60} ))
 	while :; do
 		update_running=$(oc_update_running) || return 1
 		case "$update_running" in
-			no) break ;;
+			no) return 0 ;;
 			yes) ;;
 			*) return 1 ;;
 		esac
@@ -135,6 +129,38 @@ oc_update_run() {
 		fi
 		sleep 2
 	done
+}
+
+oc_update_plugins() {
+	if [ "$update_was_running" = yes ]; then
+		oc_update_stop || return 1
+	fi
+	echo "Running official OpenClaw plugin update..."
+	oc_update_cli plugins update --all
+	update_rc=$?
+	if [ "$update_rc" -ne 0 ]; then
+		echo "OpenClaw plugin update failed (exit $update_rc)" >&2
+		return "$update_rc"
+	fi
+	echo "Plugin update completed"
+}
+
+oc_update_run() {
+	update_was_running=$(oc_update_running) || return 1
+	case "$update_was_running" in yes|no) ;; *) return 1 ;; esac
+	# 在停服前拒绝未完成或无法确认的回执，减少无效停机。
+	oc_update_receipt || return 1
+	if [ "${1:-}" = --plugins-only ]; then
+		if [ "$#" -ne 1 ]; then
+			echo "Plugin update does not accept additional arguments" >&2
+			return 1
+		fi
+		oc_update_plugins
+		return $?
+	fi
+	update_before=$(oc_update_cli --version) || return 1
+	echo "Installed before update: $update_before"
+	oc_update_stop || return 1
 	echo "Running official update preflight after Gateway shutdown..."
 	if ! oc_update_preview "$@"; then
 		echo "Official update preflight failed; package update was not started" >&2

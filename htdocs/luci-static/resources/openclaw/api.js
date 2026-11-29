@@ -41,7 +41,7 @@ return baseclass.extend({
 	setup: call('setup', [ 'version', 'install_path', 'node_version' ]),
 	uninstall: call('uninstall', [ 'also_remove_node' ]),
 	upgrade: call('upgrade', [ 'version' ]),
-	envUpgradeOpenclaw: call('env_upgrade_openclaw'),
+	envUpgradeOpenclaw: call('env_upgrade_openclaw', [ 'target' ]),
 	envUpgradeNpm: call('env_upgrade_npm'),
 	envUpgradeNode: call('env_upgrade_node', [ 'version' ]),
 	envUpgradeLog: call('env_upgrade_log'),

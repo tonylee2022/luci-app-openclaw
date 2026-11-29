@@ -177,16 +177,36 @@ try {
   fs.renameSync(oldLeasePath, newLeasePath);
   assert.match(await inspectReceipt(f.install, { leasePath: newLeasePath }), /official updater/);
 
-  // 使用真实动态导出解析覆盖生产入口，避免只验证测试注入路径。
+  // 上游同时发布临时目录实现和包装模块；租约路径由官方的具名入口决定。
   f = fixture();
-  fs.mkdirSync(path.join(f.install, 'dist'), { mode: 0o700 });
-  fs.writeFileSync(path.join(f.install, 'dist', 'tmp-openclaw-dir-test.mjs'),
-    `function resolvePreferredOpenClawTmpDir(){return ${JSON.stringify(path.dirname(f.leasePath))};}\nexport {resolvePreferredOpenClawTmpDir as n};\n`);
+  const dist = path.join(f.install, 'dist');
+  fs.mkdirSync(dist, { mode: 0o700 });
+  fs.writeFileSync(path.join(dist, 'tmp-openclaw-dir-impl.mjs'),
+    'function resolvePreferredOpenClawTmpDir() { throw new Error("generic temp root"); }\nexport { resolvePreferredOpenClawTmpDir as r };\n');
+  fs.writeFileSync(path.join(dist, 'tmp-openclaw-dir-wrapper.mjs'),
+    'export { r as resolvePreferredOpenClawTmpDir } from "./tmp-openclaw-dir-impl.mjs";\n');
+  await assert.rejects(inspectReceipt(f.install), /Unknown upstream update lease resolver/);
+
+  const current = path.join(f.parent, 'managed-update-handoffs.sqlite');
+  fs.renameSync(f.leasePath, current);
+  fs.writeFileSync(path.join(dist, 'update-managed-service-handoff-lease-impl.mjs'),
+    `function resolveManagedUpdateLeaseDatabasePath() { return ${JSON.stringify(current)}; }\nexport { resolveManagedUpdateLeaseDatabasePath as r };\n`);
+  const entry = 'import { r as resolveManagedUpdateLeaseDatabasePath } from "./update-managed-service-handoff-lease-impl.mjs";\n' +
+    'export { resolveManagedUpdateLeaseDatabasePath };\n';
+  fs.writeFileSync(path.join(dist, 'update-managed-service-handoff-lease-wrapper.mjs'), entry);
   assert.match(await inspectReceipt(f.install), /official updater/);
-  const active = new DatabaseSync(f.leasePath);
+  const active = new DatabaseSync(current);
   active.prepare('INSERT INTO managed_update_handoffs VALUES (?,?,?,?)').run(f.install, 'owner', '{}', 1);
   active.close();
   await assert.rejects(inspectReceipt(f.install, { checkOnly: true }), /Unreleased/);
+
+  // 失败可能早于回执创建，此时也要识别租约并拒绝不明确的解析器。
+  fs.rmSync(f.control, { recursive: true });
+  await assert.rejects(inspectReceipt(f.install), /Unreleased/);
+  fs.unlinkSync(current);
+  assert.equal(await inspectReceipt(f.install), 'No retained package receipt');
+  fs.writeFileSync(path.join(dist, 'update-managed-service-handoff-lease-duplicate.mjs'), entry);
+  await assert.rejects(inspectReceipt(f.install), /Unknown upstream update lease resolver/);
   console.log('ok: read-only receipt delegation and refusal cases');
 
   // 删除只影响官方投影，回执和 lease 数据库的字节必须保留。

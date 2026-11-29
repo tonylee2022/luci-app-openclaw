@@ -536,10 +536,18 @@ return view.extend({
 							window.clearTimeout(status._ocHideTimer);
 							status.className = 'oc-action-status oc-task-warn';
 							status.style.display = '';
-							dom.content(status, [
-								E('span', {}, msg), ' ',
-								ocui.button(_('Upgrade now'), 'cbi-button-action', function() { return run(_('Upgrade OpenClaw'), function() { return api.envUpgradeOpenclaw(); }); })
-							]);
+							var content = [ E('span', {}, msg) ];
+							if (d.core_update) {
+								content.push(' ', ocui.button(_('Upgrade OpenClaw'), 'cbi-button-action', function() {
+									return run(_('Upgrade OpenClaw'), function() { return api.envUpgradeOpenclaw('core'); });
+								}));
+							}
+							if (d.plugin_update) {
+								content.push(' ', ocui.button(_('Plugin upgrade'), 'cbi-button-action', function() {
+									return run(_('Plugin upgrade'), function() { return api.envUpgradeOpenclaw('plugins'); });
+								}));
+							}
+							dom.content(status, content);
 							resolve();
 						}).catch(function(e) {
 							if (Date.now() - started > timeoutMs) {

@@ -383,8 +383,11 @@ function env_upgrade_check_status() {
 		return reply(false, 'Failed to parse update check result', data);
 	let plugin_update = false;
 	for (let line in split(readfile('/tmp/openclaw-env-check.plugins') || '', '\n')) {
-		line = trim(line);
-		if (length(line) && !match(line, /up[ -]?to[ -]?date|已是最新/i)) plugin_update = true;
+		// 官方预演只有明确的版本变更行才表示可升级。
+		if (match(trim(line), /^Would update [^:]+: [^[:space:]]+ -> [^[:space:]]+/)) {
+			plugin_update = true;
+			break;
+		}
 	}
 	data.current = current;
 	data.latest = latest;
@@ -566,7 +569,12 @@ const methods = {
 	setup_log: { call: () => reply(true, '', task_status('/tmp/openclaw-setup')) },
 	uninstall_log: { call: () => reply(true, '', task_status('/tmp/openclaw-uninstall')) },
 	upgrade_log: { call: () => reply(true, '', task_status('/tmp/openclaw-plugin-upgrade')) },
-	env_upgrade_openclaw: { call: () => run_action('env-upgrade-openclaw') },
+	env_upgrade_openclaw: { args: { target: '' }, call: (r) => {
+		let target = r.args?.target || 'core';
+		if (target == 'core') return run_action('env-upgrade-openclaw');
+		if (target == 'plugins') return run_action('env-upgrade-plugins');
+		return reply(false, 'Invalid runtime upgrade target');
+	} },
 	env_upgrade_npm: { call: () => run_action('env-upgrade-npm') },
 	env_upgrade_node: { args: { version: '' }, call: (r) => match(r.args.version, /^[0-9]+\.[0-9]+\.[0-9]+$/) ? run_action('env-upgrade-node', [r.args.version]) : reply(false, 'Invalid Node version format') },
 	env_upgrade_log: { call: () => reply(true, '', task_status('/tmp/openclaw-env-upgrade')) },

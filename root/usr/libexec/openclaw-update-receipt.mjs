@@ -52,16 +52,20 @@ function openReadTransaction(file) {
 }
 
 async function currentLeasePath(installKey) {
-  // 上游模块名含内容哈希，按函数的导出名称识别；不编辑上游 dist。
+  // 从上游的具名导出使用更新租约专用解析器，沿用更新器的临时目录选择。
   const dist = path.join(installKey, 'dist');
-  const names = fs.readdirSync(dist).filter(name => /^tmp-openclaw-dir-[\w-]+\.mjs$/.test(name));
-  requireCondition(names.length === 1, 'Unknown upstream temp-root runtime; manual inspection required');
-  const file = path.join(dist, names[0]);
-  const source = fs.readFileSync(file, 'utf8');
-  const exported = source.match(/export\s*\{[^}]*\bresolvePreferredOpenClawTmpDir\s+as\s+(\w+)/);
-  requireCondition(exported, 'Unknown upstream temp-root export; manual inspection required');
-  const runtime = await import(pathToFileURL(file).href);
-  return path.join(runtime[exported[1]](), 'managed-update-handoffs.sqlite');
+  const entries = fs.readdirSync(dist, { withFileTypes: true })
+    .filter(entry => entry.isFile() && /^update-managed-service-handoff-lease-[\w-]+\.mjs$/.test(entry.name))
+    .map(entry => path.join(dist, entry.name))
+    .filter(file => /\bexport\s*\{(?:[^}]*,)?\s*resolveManagedUpdateLeaseDatabasePath\s*[,}]/.test(fs.readFileSync(file, 'utf8')));
+  const unknown = 'Unknown upstream update lease resolver; manual inspection required';
+  requireCondition(entries.length === 1, unknown);
+  const { resolveManagedUpdateLeaseDatabasePath } = await import(pathToFileURL(entries[0]).href);
+  requireCondition(typeof resolveManagedUpdateLeaseDatabasePath === 'function', unknown);
+  const file = resolveManagedUpdateLeaseDatabasePath();
+  requireCondition(absolute(file) && path.basename(file) === 'managed-update-handoffs.sqlite',
+    'Invalid upstream update lease path; manual inspection required');
+  return file;
 }
 
 function parseBounded(value) {
@@ -124,16 +128,13 @@ export async function inspectReceipt(installKey, { checkOnly = false, leasePath 
   }
   if (!stat(control)) {
     // 某些失败发生在生成安装回执之前，仍须检查已发布的升级租约。
-    const dist = path.join(installKey, 'dist');
-    if (stat(dist) && fs.readdirSync(dist).some(name => /^tmp-openclaw-dir-[\w-]+\.mjs$/.test(name))) {
-      const current = leasePath ?? await currentLeasePath(installKey);
-      if (stat(current)) {
-        const readers = [];
-        try {
-          assertEmptyLease(current, readers);
-          readers.forEach(reader => reader.assertUnchanged());
-        } finally { readers.forEach(reader => reader.db.close()); }
-      }
+    const current = leasePath ?? await currentLeasePath(installKey);
+    if (stat(current)) {
+      const readers = [];
+      try {
+        assertEmptyLease(current, readers);
+        readers.forEach(reader => reader.assertUnchanged());
+      } finally { readers.forEach(reader => reader.db.close()); }
     }
     return 'No retained package receipt';
   }

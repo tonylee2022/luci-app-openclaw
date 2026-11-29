@@ -21,25 +21,31 @@ update_owns_lock=yes
 OC_HOME="$TEST_ROOT/$CASE_NAME"
 NODE_BASE="$TEST_NODE_BASE"
 OPENCLAW_UPDATE_HEALTH_WAIT=0
-if [ "$CASE_NAME" = still-running ]; then OPENCLAW_UPDATE_STOP_WAIT=0; fi
+case "$CASE_NAME" in still-running|plugins-still-running) OPENCLAW_UPDATE_STOP_WAIT=0 ;; esac
 oc_update_running() {
-	if [ "$CASE_NAME" = stopped ] || [ -f "$OC_HOME/stopped" ]; then echo no; else echo yes; fi
+	case "$CASE_NAME" in stopped|plugins-stopped) echo no; return ;; esac
+	if [ -f "$OC_HOME/stopped" ]; then echo no; else echo yes; fi
 }
 oc_update_receipt() {
 	event "receipt $*"
-	[ "$CASE_NAME" != preflight-fail ] || return 1
-	if [ "$CASE_NAME" = unresolved ] && [ "$#" -gt 0 ]; then return 1; fi
+	case "$CASE_NAME" in
+		preflight-fail|plugins-preflight-fail) return 1 ;;
+		unresolved|plugins-unresolved) [ "$#" -eq 0 ] || return 1 ;;
+	esac
 }
 oc_update_service() {
 	event "service $*"
 	if [ "$1" = stop ]; then
 		[ "$CASE_NAME" != stop-fail ] || return 1
-		case "$CASE_NAME" in still-running|delayed-stop) ;; *) touch "$OC_HOME/stopped" ;; esac
+		case "$CASE_NAME" in still-running|delayed-stop|plugins-still-running|plugins-delayed-stop) ;; *) touch "$OC_HOME/stopped" ;; esac
 	fi
 }
 oc_update_cli() {
 	if [ "$1" = --version ]; then echo "OpenClaw test-version"; return 0; fi
 	event "cli $*"
+	if [ "$1" = plugins ]; then
+		[ "$*" = "plugins update --all" ] && [ "$(oc_update_running)" = no ] || return 99
+	fi
 	if [ "${2:-}" = --dry-run ]; then
 		[ "$(oc_update_running)" = no ] || return 1
 		[ "$CASE_NAME" != preview-fail ] || return 1
@@ -49,10 +55,13 @@ oc_update_cli() {
 		else echo "{\"dryRun\":true,\"mode\":\"npm\"}"; fi
 		return 0
 	fi
-	case "$CASE_NAME" in update-fail|update-cleanup-fail|unresolved) return 42 ;; signal) kill -TERM $$ ;; esac
+	case "$CASE_NAME" in update-fail|update-cleanup-fail|unresolved|plugins-fail|plugins-unresolved) return 42 ;; signal) kill -TERM $$ ;; esac
 }
 chown() { event "ownership $*"; }
-sleep() { event wait; [ "$CASE_NAME" != delayed-stop ] || touch "$OC_HOME/stopped"; }
+sleep() {
+	event wait
+	case "$CASE_NAME" in delayed-stop|plugins-delayed-stop) touch "$OC_HOME/stopped" ;; esac
+}
 rm() { event cache-clear; }
 release_operation_lock() { event unlock; }
 oc_update_cleanup() {
@@ -60,12 +69,15 @@ oc_update_cleanup() {
 	if [ "$CASE_NAME" = cleanup-fail ] || [ "$CASE_NAME" = update-cleanup-fail ]; then return 1; fi
 	echo "Retained runtime cleanup: {\"status\":\"ok\",\"removed\":[],\"retained\":[]}"
 }
-oc_update_health() { event health; [ "$CASE_NAME" != health-fail ]; }
+oc_update_health() {
+	event health
+	[ "$CASE_NAME" != health-fail ] && [ "$CASE_NAME" != plugins-health-fail ]
+}
 trap oc_update_finish EXIT
 trap "exit 143" TERM
-oc_update_run latest
+oc_update_run "$@"
 exit $?
-' > "$case_dir/log" 2>&1 || case_rc=$?
+' sh "${3:-latest}" > "$case_dir/log" 2>&1 || case_rc=$?
 	[ "$case_rc" = "$2" ] || { cat "$case_dir/log"; echo "FAIL: $1 exited $case_rc, expected $2"; exit 1; }
 	grep -q '^unlock$' "$case_dir/events" || { echo "FAIL: lock not released for $1"; exit 1; }
 }
@@ -124,6 +136,36 @@ run_case unresolved 42
 ! grep -q '^service start$' "$TEST_ROOT/unresolved/events"
 run_case signal 143
 grep -q '^service start$' "$TEST_ROOT/signal/events"
+
+run_case plugins-delayed-stop 0 --plugins-only
+awk '
+/^service stop$/ { stopped = 1 }
+/^wait$/ { if (!stopped) exit 1; waited = 1 }
+/^cli plugins update --all$/ { if (!waited) exit 1; updated = 1 }
+/^service start$/ { if (!updated) exit 1; started = 1 }
+/^health$/ { if (!started) exit 1; healthy = 1 }
+/^unlock$/ { if (!healthy) exit 1 }
+END { if (!healthy) exit 1 }
+' "$TEST_ROOT/plugins-delayed-stop/events"
+run_case plugins-still-running 1 --plugins-only
+assert_no_event plugins-still-running '^cli '
+grep -q 'OpenClaw is still running after stop timeout' "$TEST_ROOT/plugins-still-running/log"
+run_case plugins-preflight-fail 1 --plugins-only
+assert_no_event plugins-preflight-fail '^(service |cli )'
+run_case plugins-stopped 0 --plugins-only
+grep -q '^cli plugins update --all$' "$TEST_ROOT/plugins-stopped/events"
+assert_no_event plugins-stopped '^(service |health$)'
+run_case plugins-fail 42 --plugins-only
+grep -q 'OpenClaw plugin update failed (exit 42)' "$TEST_ROOT/plugins-fail/log"
+grep -q '^service start$' "$TEST_ROOT/plugins-fail/events"
+grep -q '^health$' "$TEST_ROOT/plugins-fail/events"
+run_case plugins-unresolved 42 --plugins-only
+assert_no_event plugins-unresolved '^(service start$|health$)'
+run_case plugins-health-fail 1 --plugins-only
+grep -q 'Gateway recovery: failed' "$TEST_ROOT/plugins-health-fail/log"
+for plugin_case in plugins-delayed-stop plugins-stopped plugins-fail plugins-unresolved plugins-health-fail; do
+	assert_no_event "$plugin_case" '^(cli update |ownership |cleanup$)'
+done
 
 NODE_NO_WARNINGS=1 node tests/test_openclaw_update.mjs
 # 构建入口必须同时安装 shell 编排器与 Node.js 检查器。

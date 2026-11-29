@@ -138,6 +138,31 @@ grep -q "envUpgradeCheckStart: call('env_upgrade_check_start')" htdocs/luci-stat
 grep -q 'api.envUpgradeCheckStart()' htdocs/luci-static/resources/view/openclaw/overview.js || fail "runtime update UI must start the background check before polling"
 sed -n '/"write"/,$p' root/usr/share/rpcd/acl.d/luci-app-openclaw.json | grep -q '"env_upgrade_check_start"' || fail "runtime update-check startup must require write ACL"
 
+# 原样覆盖 LEDE 预演中的保留提示，只承认官方明确给出的升级。
+plugin_preview_pattern=$(sed -n 's@.*match(trim(line), /\(.*\)/)).*@\1@p' root/usr/share/rpcd/ucode/luci.openclaw)
+[ -n "$plugin_preview_pattern" ] || fail "plugin update preview must have a positive match"
+if printf '%s\n' \
+	'Keeping "brave" at 2026.11.12: stable channel requires a compatible stable plugin >=2026.11.12; refusing an unversioned artifact.' \
+	'Keeping "deepseek" at 2026.11.12: stable channel requires a compatible stable plugin >=2026.11.12; refusing an unversioned artifact.' \
+	'codex is up to date (2026.11.12).' \
+	'No tracked plugins or hook packs to update.' \
+	'Would downgrade example: 3.0.0 -> 2.0.0.' | grep -Eq "$plugin_preview_pattern"; then
+	fail "a held, unchanged or downgraded plugin must not advertise an upgrade"
+fi
+for report in 'Would update example: 1.0.0 -> 2.0.0.' 'Would update hook pack "example": 1.0.0 -> 2.0.0.'; do
+	printf '%s\n' "$report" | grep -Eq "$plugin_preview_pattern" || fail "official upgrade was missed: $report"
+done
+grep -Fq "if (target == 'plugins') return run_action('env-upgrade-plugins');" root/usr/share/rpcd/ucode/luci.openclaw || fail "RPC must route the plugin target to the plugin task"
+grep -Fq "envUpgradeOpenclaw: call('env_upgrade_openclaw', [ 'target' ])" htdocs/luci-static/resources/openclaw/api.js || fail "upgrade API must forward the selected target"
+grep -A4 -F 'if (d.plugin_update) {' htdocs/luci-static/resources/view/openclaw/overview.js |
+	grep -Fq "api.envUpgradeOpenclaw('plugins')" || fail "plugin update availability must offer the plugin action"
+plugin_upgrade=$(sed -n '/^[[:space:]]*env-upgrade-plugins)/,/^[[:space:]]*;;/p' root/usr/libexec/openclaw-rpc.sh)
+printf '%s\n' "$plugin_upgrade" | grep -Fq 'OPENCLAW_UPDATE_LOCK_HELD=1 /usr/libexec/openclaw-update.sh --plugins-only' || fail "plugin task must use the shared Gateway lifecycle"
+printf '%s\n' "$plugin_upgrade" | grep -Fq 'start_task /tmp/openclaw-env-upgrade' || fail "plugin upgrade must share runtime logs and the operation lock"
+if printf '%s\n' "$plugin_upgrade" | grep -Eq -- 'plugins update --all|restart_gateway'; then
+	fail "plugin task must not bypass the shared Gateway lifecycle"
+fi
+
 # 备份恢复功能已整体移除: 不得有任何 backup action/方法/helper 残留。
 if grep -qi 'backup' root/usr/libexec/openclaw-rpc.sh root/usr/share/rpcd/ucode/luci.openclaw root/usr/share/rpcd/acl.d/luci-app-openclaw.json htdocs/luci-static/resources/openclaw/api.js htdocs/luci-static/resources/view/openclaw/overview.js; then
 	fail "backup/restore feature must be fully removed (no backup references should remain)"
