@@ -152,33 +152,33 @@ for (const addressWithPrefix of addresses.trim().split(/\s+/)) {
 const stat = fs.lstatSync(file);
 if (!stat.isFile() || stat.uid !== process.getuid() || stat.size > 65536) throw Error('Unsafe Control UI CSP module');
 const source = fs.readFileSync(file, 'utf8');
-const builder = source.match(/^function buildControlUiCspHeader\((\w+)\) \{\n(?:\t\1 = [^\n]+; \/\/ patched by luci-app-openclaw\n)?/m);
+const builder = source.match(/function buildControlUiCspHeader\((\w+)\)\s*\{/);
 if (!builder) throw Error('Unrecognized Control UI CSP builder');
+const header = source.match(/function applyControlUiSecurityHeaders\((\w+),\s*(\w+)\)\s*\{/);
+if (!header) throw Error('Unrecognized Control UI header handler');
 const options = builder[1];
+const upstreamAncestors = `${header[2]}?.frameAncestors`;
 const allowed = JSON.stringify([...origins]);
-const originalBuilder = `function buildControlUiCspHeader(${options}) {\n`;
-// HTML 渲染会重建 CSP，使用与初始响应头相同的直连来源。
-const replacementBuilder = origins.size ? originalBuilder +
-	`\t${options} = { ...${options}, frameAncestors: ${options}?.frameAncestors ?? ${allowed} }; // patched by luci-app-openclaw\n`
-	: originalBuilder;
-const match = source.match(/^function applyControlUiSecurityHeaders\((\w+), (\w+)\) \{\n[\s\S]*?^\}/m);
-if (!match) throw Error('Unrecognized Control UI header handler');
-const [handler, response, context] = match;
-const upstreamAncestors = `${context}?.frameAncestors`;
-const originalHandler = handler
-	.replace(/^\tconst luciFrameAncestors = [^\n]+; \/\/ patched by luci-app-openclaw\n/m, '')
+
+// 上游模块可能整行打包。先移除两代 LuCI 补丁，再按当前监听地址生成策略。
+const clean = source
+	.replace(/\/\* luci-iframe-default:start \*\/[\s\S]*?\/\* luci-iframe-default:end \*\//g, '')
+	.replace(/\/\* luci-iframe-policy:start \*\/[\s\S]*?\/\* luci-iframe-policy:end \*\//g, `if (${upstreamAncestors}.length)`)
+	.replace(/^\t\w+ = [^\n]+; \/\/ patched by luci-app-openclaw\n/gm, '')
+	.replace(/^\tconst luciFrameAncestors = [^\n]+; \/\/ patched by luci-app-openclaw\n/gm, '')
 	.replaceAll('luciFrameAncestors', upstreamAncestors);
-const original = [
-	`\tif (${upstreamAncestors}.length) ${response}.removeHeader("X-Frame-Options");`,
-	`\telse ${response}.setHeader("X-Frame-Options", "DENY");`,
-	`\t${response}.setHeader("Content-Security-Policy", buildControlUiCspHeader({ frameAncestors: ${upstreamAncestors} }));`
-].join('\n');
-if (!originalHandler.includes(original)) throw Error('Unrecognized Control UI frame policy');
-const replacement = origins.size ? originalHandler.replace(original, [
-	`\tconst luciFrameAncestors = ${upstreamAncestors} ?? ${allowed}; // patched by luci-app-openclaw`,
-	original.replaceAll(upstreamAncestors, 'luciFrameAncestors')
-].join('\n')) : originalHandler;
-const patched = source.replace(handler, replacement).replace(builder[0], replacementBuilder);
+const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const frameCheck = new RegExp(`if\\s*\\(${escapeRegExp(upstreamAncestors)}\\.length\\)`, 'g');
+if ([...clean.matchAll(frameCheck)].length !== 1) throw Error('Unrecognized Control UI frame policy');
+
+let patched = clean;
+if (origins.size) {
+	// HTML 渲染会重建 CSP，与初始响应头共用 LAN 默认值，保留显式策略。
+	patched = patched.replace(builder[0], builder[0] +
+		`/* luci-iframe-default:start */${options}={...${options},frameAncestors:${options}?.frameAncestors??${allowed}};/* luci-iframe-default:end */`);
+	patched = patched.replace(frameCheck,
+		`/* luci-iframe-policy:start */if ((${upstreamAncestors}??${allowed}).length)/* luci-iframe-policy:end */`);
+}
 if (patched !== source) {
 	const workspace = fs.mkdtempSync(path.join(path.dirname(file), '.luci-iframe-'));
 	const temporary = path.join(workspace, path.basename(file));
