@@ -39,7 +39,8 @@ try {
  const d=JSON.parse(s);
  if(d.dryRun!==true || !["npm","pnpm","bun"].includes(d.mode) ||
     ("failures" in d && (!Array.isArray(d.failures) || d.failures.length>0)))process.exitCode=1;
- else console.log("Official update preflight passed");
+ else if(typeof d.targetVersion==="string" && /^[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*$/.test(d.targetVersion))
+   console.log(d.targetVersion);
 }catch { process.exitCode=1; }
 });'
 }
@@ -91,6 +92,27 @@ oc_update_cleanup() {
 	return 0
 }
 
+oc_update_report_version() {
+	local update_after update_after_version
+	update_after=$(oc_update_cli --version) || {
+		echo "Failed to verify the OpenClaw version after the update" >&2
+		return 1
+	}
+	update_after_version=$(printf '%s\n' "$update_after" | awk '/^OpenClaw / { print $2; exit }')
+	if [ "$update_was_running" = no ]; then
+		echo "OpenClaw CLI after update command: $update_after"
+		echo "Gateway is stopped; any staged update activates on its next start"
+		return 0
+	fi
+	echo "Installed after update: $update_after"
+	# 上游可回退到先前版本并恢复健康，不能据此判定新版本已激活。
+	if [ -n "$update_target_version" ] && [ "$update_after" = "$update_before" ] &&
+	   [ "$update_after_version" != "$update_target_version" ]; then
+		echo "OpenClaw $update_target_version did not activate after Gateway recovery" >&2
+		return 1
+	fi
+}
+
 oc_update_finish() {
 	update_exit=$?
 	trap - EXIT INT TERM
@@ -98,6 +120,9 @@ oc_update_finish() {
 		if ! oc_update_restore; then
 			[ "$update_exit" -ne 0 ] || update_exit=1
 		fi
+	fi
+	if [ "$update_exit" -eq 0 ] && [ "${update_package_ready:-no}" = yes ]; then
+		oc_update_report_version || update_exit=1
 	fi
 	# 仅在核心更新实际运行过之后清理；仍持有 LuCI 操作锁。
 	if [ "${update_attempted:-no}" = yes ]; then
@@ -162,10 +187,11 @@ oc_update_run() {
 	echo "Installed before update: $update_before"
 	oc_update_stop || return 1
 	echo "Running official update preflight after Gateway shutdown..."
-	if ! oc_update_preview "$@"; then
+	if ! update_target_version=$(oc_update_preview "$@"); then
 		echo "Official update preflight failed; package update was not started" >&2
 		return 1
 	fi
+	echo "Official update preflight passed"
 	# 历史备份可能含失效软链接；修正链接本身，避免越过运行目录修改目标。
 	chown -hR openclaw:openclaw "$OC_HOME" || return 1
 	update_attempted=yes
@@ -179,9 +205,7 @@ oc_update_run() {
 		echo "OpenClaw update failed (exit $update_rc); service recovery does not imply upgrade success" >&2
 		return "$update_rc"
 	fi
-	update_after=$(oc_update_cli --version) || return 1
-	echo "Installed after update: $update_after"
-	echo "Package update completed; gateway verification follows if previously running"
+	update_package_ready=yes
 }
 
 [ "${OPENCLAW_UPDATE_LIBRARY_ONLY:-0}" != 1 ] || return 0
@@ -198,6 +222,7 @@ if [ "${OPENCLAW_UPDATE_LOCK_HELD:-0}" != 1 ]; then
 fi
 update_restore_needed=no
 update_attempted=no
+update_package_ready=no
 trap oc_update_finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM

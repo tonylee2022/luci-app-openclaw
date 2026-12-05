@@ -57,10 +57,9 @@ port (default `18789`) or LuCI to the WAN.
   console. Use the **Health → secrets audit** scan to find remaining plaintext
   credentials and migrate them with `openclaw secrets configure`.
 
-### Embedded Control UI
+### Control UI
 
-The LuCI **Web 控制台** embeds the OpenClaw Control UI over LAN HTTP. To make a
-zero-config embedded console work in a plain-HTTP browser context, the gateway's
-default device-auth and origin checks are intentionally relaxed. These are
-LAN-scoped trade-offs and assume a trusted LAN — do not expose the gateway to
-the WAN.
+The LuCI **Web 控制台** opens the OpenClaw Control UI in a new window over LAN
+HTTP. OpenClaw enforces device pairing, and LuCI can review pairing requests.
+The gateway uses Host-header origin fallback and serves the upstream framing
+policy. Keep the gateway port on a trusted LAN.

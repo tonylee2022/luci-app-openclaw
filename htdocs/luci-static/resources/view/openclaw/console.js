@@ -80,11 +80,9 @@ return view.extend({
 					ocui.setStatus(self.pairingStatus, 'error', _((result && result.message) || 'Device pairing operation failed'));
 					return;
 				}
-				ocui.setStatus(self.pairingStatus, 'success', approving ? _('Device approved. Reconnecting the console...') : _('Device pairing request rejected.'));
+				ocui.setStatus(self.pairingStatus, 'success', approving ? _('Operation succeeded') : _('Device pairing request rejected.'));
 				ocui.hideStatusLater(self.pairingStatus, 5000);
-				return self.updatePairings().then(function() {
-					if (approving && self.consoleFrame) self.consoleFrame.src = self.consoleFrame.src;
-				});
+				return self.updatePairings();
 			}).catch(function(err) {
 				ocui.setStatus(self.pairingStatus, 'error', String((err && err.message) || err || _('Device pairing operation failed')));
 			});
@@ -96,20 +94,17 @@ return view.extend({
 		ocui.applyTheme();
 		var status = results[0].data || {}, token = results[1].data || {};
 		var titleText = status.active_model ? _('Active model: %s').format(status.active_model) : _('OpenClaw Gateway');
-		var body, openBtn = null;
-		if (!status.gateway_running) {
-			body = E('div', { 'class': 'oc-card-body' }, [
-				E('span', { 'class': status.gateway_starting ? 'oc-badge oc-warn' : 'oc-badge oc-error' }, status.gateway_starting ? _('Gateway is starting') : _('Gateway not running'))
-			]);
-		} else {
+		var gatewayAction;
+		if (status.gateway_running) {
 			var url = 'http://' + window.location.hostname + ':' + status.port + '/';
 			if (token.token) url += '#token=' + encodeURIComponent(token.token);
-			openBtn = E('a', { 'class': 'cbi-button cbi-button-action', 'style': 'text-decoration:none', href: url, target: '_blank', rel: 'noopener' }, _('Open in new window'));
-			this.consoleFrame = E('iframe', { 'class': 'oc-iframe', src: url, allowfullscreen: 'true' });
-			body = E('div', { 'class': 'oc-card-body' }, [ this.consoleFrame ]);
+			gatewayAction = E('a', { 'class': 'cbi-button cbi-button-action', 'style': 'text-decoration:none', href: url, target: '_blank', rel: 'noopener' }, _('Open in new window'));
+		} else {
+			gatewayAction = E('span', { 'class': status.gateway_starting ? 'oc-badge oc-warn' : 'oc-badge oc-error' }, status.gateway_starting ? _('Gateway is starting') : _('Gateway not running'));
 		}
-		var titleChildren = [ E('span', {}, titleText) ];
-		if (openBtn) titleChildren.push(openBtn);
+		var gatewayCard = E('div', { 'class': 'oc-card' }, [
+			E('div', { 'class': 'oc-card-title oc-card-title-row', 'style': 'display:flex;align-items:center;justify-content:space-between;gap:.5rem' }, [ E('span', {}, titleText), gatewayAction ])
+		]);
 
 		this.pairingBody = E('div', { 'class': 'oc-card-body' });
 		this.pairingStatus = E('div', { 'class': 'oc-action-status', 'style': 'display:none' });
@@ -128,9 +123,9 @@ return view.extend({
 
 		return E('div', {}, [
 			ocui.cssLink(),
-			E('div', { 'class': 'oc-header' }, [ E('h2', {}, _('Web Console')), E('p', { 'class': 'oc-muted' }, _('Embeds the official OpenClaw admin interface.')) ]),
-			pairingCard,
-			E('div', { 'class': 'oc-card' }, [ E('div', { 'class': 'oc-card-title oc-card-title-row', 'style': 'display:flex;align-items:center;justify-content:space-between;gap:.5rem' }, titleChildren), body ])
+			E('div', { 'class': 'oc-header' }, [ E('h2', {}, _('Web Console')) ]),
+			gatewayCard,
+			pairingCard
 		]);
 	},
 

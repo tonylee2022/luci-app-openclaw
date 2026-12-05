@@ -318,9 +318,8 @@ grep -q "openclaw-weixin" root/etc/init.d/openclaw || fail "weixin channel migra
 grep -q "var url = 'http://'" htdocs/luci-static/resources/view/openclaw/console.js || fail "console must force HTTP gateway URL"
 grep -q "rpc.declare" htdocs/luci-static/resources/openclaw/api.js || fail "views must use LuCI rpc declarations"
 grep -q "poll.add" htdocs/luci-static/resources/view/openclaw/overview.js || fail "overview status polling missing"
-grep -Fq 'control-ui-*.js' root/etc/init.d/openclaw || fail "iframe patch must cover current control-ui bundles"
-if grep -Fq 'ALLOW-FROM *' root/etc/init.d/openclaw; then
-	fail "iframe patch must remove X-Frame-Options instead of using unsupported ALLOW-FROM"
+if grep -Eq 'patch_(modern_)?iframe_headers|X-Frame-Options|frame-ancestors' root/etc/init.d/openclaw; then
+	fail "Gateway startup must leave the upstream framing policy intact"
 fi
 
 grep -q "root/usr/libexec" scripts/build_ipk.sh || fail "ipk script must package shell helpers"

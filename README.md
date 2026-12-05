@@ -22,7 +22,7 @@ OpenClaw AI 网关的 OpenWrt / iStoreOS LuCI 管理插件。
   </tr>
   <tr>
     <td width="50%" valign="top"><img src="docs/images/channels.png" alt="消息渠道" width="100%" /><br/><sub><b>配置管理 · 渠道</b>：微信扫码登录、Telegram Bot Token 配置与配对。</sub></td>
-    <td width="50%" valign="top"><img src="docs/images/console.png" alt="Web 控制台" width="100%" /><br/><sub><b>Web 控制台</b>：内嵌 OpenClaw 官方管理界面，直接对话与管理。</sub></td>
+    <td width="50%" valign="top"><img src="docs/images/console.png" alt="OpenClaw 官方控制台" width="100%" /><br/><sub><b>OpenClaw 官方控制台</b>用于对话与管理。</sub></td>
   </tr>
 </table>
 
@@ -45,7 +45,7 @@ OpenClaw AI 网关的 OpenWrt / iStoreOS LuCI 管理插件。
 - **日志**：网关日志查看（行数 50/100/200、加载、清空、2 秒自动刷新）。
 
 ### 其它
-- **Web 控制台**：嵌入 OpenClaw 控制台。
+- **Web 控制台**在新窗口打开 OpenClaw 官方控制台，设备配对可在 LuCI 完成。
 - **主题适配**：插件自带明/暗两套样式，跟随当前 LuCI 主题（如 Argon）的明暗自动切换。
 - **中英双语**：界面、菜单与操作反馈支持简体中文 / English，随 LuCI 界面语言自动切换（标准 LuCI i18n，语言包 `po/zh_Hans/`，安装为 `usr/lib/lua/luci/i18n/openclaw.zh-cn.lmo`）。注：网页内嵌终端（官方配置向导 / openclaw-shell）由 ttyd 运行，其输出不随界面语言切换。
 - **安全模型**：OpenClaw 以 `openclaw` 系统用户运行；`openclaw` / `openclaw-shell` 在以 root 调用时自动降权到正确用户身份。
@@ -205,7 +205,7 @@ openclaw-env setup
 - **网关令牌解耦**：网关认证令牌存于 UCI（`/etc/config/openclaw`，不在 OpenClaw 状态目录及其私有 Git 历史中），运行时经环境变量（`OPENCLAW_GATEWAY_TOKEN` / `gateway run --token`）注入网关与 CLI。`openclaw.json` **不再写入明文令牌**——因此用户在 OpenClaw 内用 `openclaw secrets configure/apply` 迁移或抹除 `gateway.auth.token` 时，env 注入优先生效，LuCI 控制台与各功能不受影响。
 - **SecretRef 兼容**：Telegram 等渠道状态在密钥被迁移为 SecretRef（密钥已托管）后能优雅降级显示，不会因读到引用而出错；健康检查提供「密钥明文扫描」引导迁移。
 - **配置终端**：早期以 root 监听网络的 Web PTY（`web-pty`）已**退役**（它曾构成 `openclaw`→root 本地提权面）；配置统一改用以 `openclaw` 身份、绑 `br-lan` 的 ttyd 向导。
-- **Web 控制台的信任假设**：内嵌的 OpenClaw 控制台经 LAN、HTTP 访问，为此放宽了网关的设备认证与来源校验，意味着**信任 LAN 内的访问者**——请勿将网关端口（默认 18789）暴露到 WAN。详见 [SECURITY.md](SECURITY.md)。
+- **Web 控制台的信任假设**。LuCI 通过 LAN HTTP 打开 OpenClaw 控制台，由 OpenClaw 处理设备配对。网关采用基于 Host 请求头的来源回退策略，请将网关端口（默认 18789）限制在可信 LAN 内。详见 [SECURITY.md](SECURITY.md)。
 - **插件策略不干预**：插件的启用、禁用、白名单、拒绝列表等策略完全由 OpenClaw 官方机制与用户配置管理，本项目不干预（微信渠道的用户驱动安装/启用/卸载除外）。
 
 ## 📜 版权与开源声明

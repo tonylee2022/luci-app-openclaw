@@ -69,11 +69,15 @@ function task_status(prefix, log_path) {
 	return { running, done: !running && code >= 0, exit_code: code, state: running ? 'running' : code == 0 ? 'success' : code > 0 ? 'failed' : 'idle', log, updated: info?.mtime || 0 };
 }
 
-function package_version(root) {
-	for (let file in [ root + '/.npm-global/lib/node_modules/openclaw/package.json', root + '/.npm-global/node_modules/openclaw/package.json', root + '/node/lib/node_modules/openclaw/package.json' ]) {
+function package_version(p) {
+	// 官方启动器切换活动发行版后，全局 npm 包仍可作为启动入口保留。
+	for (let dir in [ p.state + '/git-install/openclaw', p.global + '/lib/node_modules/openclaw',
+	                  p.global + '/node_modules/openclaw', p.node + '/lib/node_modules/openclaw',
+	                  p.root + '/node/lib/node_modules/openclaw' ]) {
 		try {
-			let value = json(readfile(file));
-			if (value?.version) return value.version;
+			let value = json(readfile(dir + '/package.json'));
+			if (value?.name == 'openclaw' && type(value.version) == 'string' && length(value.version))
+				return value.version;
 		} catch (e) {}
 	}
 	return '';
@@ -88,18 +92,15 @@ function static_status(p) {
 	if (cached_root == p.root && time() - checked < 60) {
 		return {
 			node_version: trim(readfile(prefix + '.node') || ''),
-			oc_version: trim(readfile(prefix + '.openclaw') || ''),
 			disk_free: trim(readfile(prefix + '.disk') || '')
 		};
 	}
 	let data = {
 		node_version: access(p.node + '/bin/node') ? run(shellquote(p.node + '/bin/node') + ' --version') : '',
-		oc_version: package_version(p.root),
 		disk_free: run('df -h ' + shellquote(p.base) + " | tail -1 | awk '{print $4}'")
 	};
 	writefile(prefix + '.root', p.root);
 	writefile(prefix + '.node', data.node_version);
-	writefile(prefix + '.openclaw', data.oc_version);
 	writefile(prefix + '.disk', data.disk_free);
 	writefile(prefix + '.time', '' + time());
 	return data;
@@ -134,7 +135,7 @@ function status() {
 		gateway_failed: !gateway && gateway_instance.exit_code != null && gateway_instance.exit_code != 0,
 		gateway_exit_code: gateway_instance.exit_code ?? '', pid,
 		memory_kb, uptime: '', node_version: cached.node_version,
-		oc_version: cached.oc_version, plugin_version: trim(readfile('/usr/share/openclaw/VERSION') || ''), disk_free: cached.disk_free,
+		oc_version: package_version(p), plugin_version: trim(readfile('/usr/share/openclaw/VERSION') || ''), disk_free: cached.disk_free,
 		active_model: config?.agents?.defaults?.model?.primary || '', channels: channel_text,
 		stable_version
 	});
@@ -358,8 +359,6 @@ function plugin_capability_check() {
 function env_upgrade_check_status() {
 	let p = paths();
 	if (!p) return reply(false, 'Invalid install path');
-	let current = package_version(p.root);
-	if (!current) return reply(false, 'OpenClaw is not installed');
 	let data = task_status('/tmp/openclaw-env-check');
 	if (!data.done) return reply(true, '', data);
 	if (data.exit_code != 0) return reply(false, 'Failed to check for updates (check your network)', data);
@@ -377,8 +376,12 @@ function env_upgrade_check_status() {
 	let registry_version = status?.update?.registry?.latestVersion;
 	if (status?.update?.error || type(registry_version) != 'string' || !length(registry_version))
 		return reply(false, 'Failed to check for updates (check your network)', data);
+	// 当前版本和可用性优先使用同一次官方查询的 CLI 状态。
+	let current = status?.releaseStatus?.cli?.version;
+	if (type(current) != 'string' || !length(current)) current = package_version(p);
+	if (!current) return reply(false, 'OpenClaw is not installed', data);
 	let core_update = availability.hasRegistryUpdate;
-	let latest = core_update ? availability.latestVersion : current;
+	let latest = core_update ? availability.latestVersion : registry_version;
 	if (type(latest) != 'string' || !length(latest))
 		return reply(false, 'Failed to parse update check result', data);
 	let plugin_update = false;

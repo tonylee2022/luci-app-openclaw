@@ -123,117 +123,6 @@ fix_managed_plugin_ownership() {
 	chown -R openclaw:openclaw "$projects" 2>/dev/null || true
 }
 
-patch_modern_iframe_headers() {
-	local addresses listeners
-	addresses="$(uci -q get network.lan.ipaddr 2>/dev/null || :) $(uci -q get network.lan.ip6addr 2>/dev/null || :)"
-	listeners="$(uci -q get uhttpd.main.listen_http 2>/dev/null || :)"
-	# 以包属主更新控制台模块，避免特权进程写入运行用户掌控的目录。
-	su -s /bin/sh -c 'exec "$@"' -- openclaw sh "$NODE_BIN" --input-type=module - "$1" "$addresses" "$listeners" <<'NODE'
-import fs from 'node:fs';
-import net from 'node:net';
-import path from 'node:path';
-
-const [file, addresses, listeners] = process.argv.slice(2);
-const origins = new Set();
-for (const addressWithPrefix of addresses.trim().split(/\s+/)) {
-	const address = addressWithPrefix.split('/')[0];
-	const family = net.isIP(address);
-	if (!family) continue;
-	const host = family === 6 ? `[${address}]` : address;
-	const wildcard = family === 6 ? '[::]' : '0.0.0.0';
-	for (const listener of listeners.trim().split(/\s+/)) {
-		const binding = listener.match(/^(.*):([0-9]{1,5})$/);
-		if (!binding || (binding[1] !== wildcard && binding[1] !== host)) continue;
-		const port = Number(binding[2]);
-		if (port > 0 && port <= 65535) origins.add(new URL(`http://${host}:${port}`).origin);
-	}
-}
-
-const stat = fs.lstatSync(file);
-if (!stat.isFile() || stat.uid !== process.getuid() || stat.size > 65536) throw Error('Unsafe Control UI CSP module');
-const source = fs.readFileSync(file, 'utf8');
-const builder = source.match(/function buildControlUiCspHeader\((\w+)\)\s*\{/);
-if (!builder) throw Error('Unrecognized Control UI CSP builder');
-const header = source.match(/function applyControlUiSecurityHeaders\((\w+),\s*(\w+)\)\s*\{/);
-if (!header) throw Error('Unrecognized Control UI header handler');
-const options = builder[1];
-const upstreamAncestors = `${header[2]}?.frameAncestors`;
-const allowed = JSON.stringify([...origins]);
-
-// 上游模块可能整行打包。先移除两代 LuCI 补丁，再按当前监听地址生成策略。
-const clean = source
-	.replace(/\/\* luci-iframe-default:start \*\/[\s\S]*?\/\* luci-iframe-default:end \*\//g, '')
-	.replace(/\/\* luci-iframe-policy:start \*\/[\s\S]*?\/\* luci-iframe-policy:end \*\//g, `if (${upstreamAncestors}.length)`)
-	.replace(/^\t\w+ = [^\n]+; \/\/ patched by luci-app-openclaw\n/gm, '')
-	.replace(/^\tconst luciFrameAncestors = [^\n]+; \/\/ patched by luci-app-openclaw\n/gm, '')
-	.replaceAll('luciFrameAncestors', upstreamAncestors);
-const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const frameCheck = new RegExp(`if\\s*\\(${escapeRegExp(upstreamAncestors)}\\.length\\)`, 'g');
-if ([...clean.matchAll(frameCheck)].length !== 1) throw Error('Unrecognized Control UI frame policy');
-
-let patched = clean;
-if (origins.size) {
-	// HTML 渲染会重建 CSP，与初始响应头共用 LAN 默认值，保留显式策略。
-	patched = patched.replace(builder[0], builder[0] +
-		`/* luci-iframe-default:start */${options}={...${options},frameAncestors:${options}?.frameAncestors??${allowed}};/* luci-iframe-default:end */`);
-	patched = patched.replace(frameCheck,
-		`/* luci-iframe-policy:start */if ((${upstreamAncestors}??${allowed}).length)/* luci-iframe-policy:end */`);
-}
-if (patched !== source) {
-	const workspace = fs.mkdtempSync(path.join(path.dirname(file), '.luci-iframe-'));
-	const temporary = path.join(workspace, path.basename(file));
-	try {
-		fs.writeFileSync(temporary, patched, { mode: stat.mode & 0o777 });
-		fs.renameSync(temporary, file);
-	} finally {
-		if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
-		fs.rmdirSync(workspace);
-	}
-}
-NODE
-}
-
-patch_iframe_headers() {
-local dist="${OC_GLOBAL}/lib/node_modules/openclaw/dist" modern=0 patched=0 f
-
-# 新版控制台从上下文生成 CSP，直连时仅允许 LAN 上 LuCI 的 HTTP 来源。
-for f in "$dist"/control-ui-csp-*.mjs "$dist"/control-ui-csp-*.js; do
-	[ -f "$f" ] || continue
-	modern=1
-	if patch_modern_iframe_headers "$f"; then
-		logger -t openclaw "Configured LAN LuCI iframe policy in $f"
-	else
-		logger -t openclaw "Could not configure LAN LuCI iframe policy in $f"
-	fi
-done
-[ "$modern" -eq 0 ] || return 0
-
-# 搜索 server.impl 和 control-ui bundle，兼容新版 .mjs 模块。
-for f in $(find "$dist" -type f \( -name "server.impl-*.js" -o -name "server.impl-*.mjs" -o -name "control-ui-*.js" -o -name "control-ui-*.mjs" \) 2>/dev/null); do
-	if grep -q "X-Frame-Options.*DENY\|frame-ancestors.*none" "$f" 2>/dev/null; then
-		sed -i 's|res\.setHeader("X-Frame-Options", "DENY");|// res.setHeader("X-Frame-Options", "DENY"); // patched by luci-app-openclaw|g' "$f"
-		sed -i "s|\"frame-ancestors 'none'\"|\"frame-ancestors *\"|g" "$f"
-		logger -t openclaw "Patched iframe headers in $f"
-		patched=1
-	fi
-done
-
-# 搜索其他可能包含安全头的 gateway bundle。
-for search_root in "${OC_GLOBAL}" "${NODE_BASE}/lib"; do
-	[ -d "$search_root" ] || continue
-	for f in $(find "$search_root" -type f \( -name "gateway-cli-*.js" -o -name "gateway-cli-*.mjs" \) 2>/dev/null); do
-		if grep -q "X-Frame-Options.*DENY" "$f" 2>/dev/null; then
-			sed -i "s|res.setHeader(\"X-Frame-Options\", \"DENY\");|// res.setHeader(\"X-Frame-Options\", \"DENY\"); // patched by luci-app-openclaw|g" "$f"
-			sed -i "s|\"frame-ancestors 'none'\"|\"frame-ancestors *\"|g" "$f"
-			logger -t openclaw "Patched iframe headers in $f"
-			patched=1
-		fi
-	done
-done
-
-[ $patched -eq 1 ] && logger -t openclaw "iframe headers patched successfully"
-}
-
 sync_uci_to_json() {
 # 将 UCI 配置同步到 openclaw.json (端口/绑定/控制台安全项等)。
 local port bind token
@@ -457,7 +346,7 @@ if (!d.gateway.mode) d.gateway.mode = 'local';
 if (!d.gateway.port) d.gateway.port = 18789;
 if (!d.gateway.bind) d.gateway.bind = 'lan';
 
-// 确保 controlUi 安全配置存在 (允许非 loopback 绑定和 LuCI iframe 嵌入)
+// 确保 controlUi 安全配置支持 LAN 直连。
 // 2026.8.1 已废弃 dangerouslyDisableDeviceAuth；旧安装在启动时一并清理。
 if (!d.gateway.controlUi) d.gateway.controlUi = {};
 delete d.gateway.controlUi.dangerouslyDisableDeviceAuth;
@@ -507,10 +396,7 @@ fs.writeFileSync(f, JSON.stringify(d, null, 2));
 			chmod -R 755 "${OC_DATA}/.openclaw/extensions" 2>/dev/null || true
 		fi
 
-	# Patch iframe 安全头，允许 LuCI 嵌入
 	fix_managed_plugin_ownership
-
-	patch_iframe_headers
 
 # 将 UCI bind 映射到 openclaw gateway --bind 参数
 local gw_bind="loopback"

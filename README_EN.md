@@ -22,7 +22,7 @@ Run OpenClaw on your router and use LuCI to install its runtime, manage the serv
   </tr>
   <tr>
     <td width="50%" valign="top"><img src="docs/images/channels.png" alt="Messaging channels" width="100%" /><br/><sub><b>Configuration · Channels</b>: WeChat QR-code login, Telegram Bot Token setup, and pairing.</sub></td>
-    <td width="50%" valign="top"><img src="docs/images/console.png" alt="Web console" width="100%" /><br/><sub><b>Web Console</b>: use the embedded official OpenClaw management interface to chat and administer the gateway.</sub></td>
+    <td width="50%" valign="top"><img src="docs/images/console.png" alt="OpenClaw Control UI" width="100%" /><br/><sub><b>OpenClaw Control UI</b> for chat and gateway administration.</sub></td>
   </tr>
 </table>
 
@@ -48,7 +48,7 @@ Run OpenClaw on your router and use LuCI to install its runtime, manage the serv
 
 ### Other
 
-- **Web Console**: embeds the official OpenClaw console.
+- **Web Console** opens the official OpenClaw console in a new window. Use LuCI to handle device pairing.
 - **Theme support**: built-in light and dark styles follow the active LuCI theme, including themes such as Argon.
 - **Chinese and English UI**: pages, menus, and operation feedback follow the selected LuCI language through standard LuCI i18n. The Simplified Chinese catalog lives in `po/zh_Hans/` and is installed as `usr/lib/lua/luci/i18n/openclaw.zh-cn.lmo`. Embedded ttyd terminal output does not follow the LuCI language setting.
 - **Security model**: OpenClaw runs as the `openclaw` system user. When invoked by root, `openclaw` and `openclaw-shell` automatically drop privileges to the correct user.
@@ -208,7 +208,7 @@ The example uses the default `/opt` base path; actual values follow the selected
 - **Gateway token separation**: the gateway token is stored in UCI at `/etc/config/openclaw`, outside the OpenClaw state directory and its private Git history. It is injected into the gateway and CLI through `OPENCLAW_GATEWAY_TOKEN` and `gateway run --token`. No plaintext token is written to `openclaw.json`, so migrating or removing `gateway.auth.token` with `openclaw secrets configure/apply` does not break LuCI console access.
 - **SecretRef compatibility**: channel status gracefully handles secrets migrated to SecretRef instead of failing when it encounters a reference. The health page includes a plaintext-secret scan to guide migration.
 - **Setup terminal**: the former root-run, network-listening Web PTY has been retired because it exposed a local `openclaw`-to-root privilege-escalation path. Setup now uses a ttyd wizard running as `openclaw` and bound to `br-lan`.
-- **Web Console trust assumption**: the embedded OpenClaw console is accessed over HTTP on the LAN and relaxes gateway device-authentication and origin checks. It therefore **trusts users on the LAN**. Never expose the gateway port, `18789` by default, to the WAN. See [SECURITY.md](SECURITY.md).
+- **Web Console trust assumption**. LuCI opens the OpenClaw console over LAN HTTP, and OpenClaw handles device pairing. The gateway uses Host-header origin fallback. Keep the gateway port, `18789` by default, on a trusted LAN. See [SECURITY.md](SECURITY.md).
 - **No plugin-policy interference**: plugin allowlists, denylists, enablement, and other policy remain under OpenClaw's official mechanisms and the user's control. The only exception is user-driven installation, enablement, and removal of the WeChat channel.
 
 ## 📜 Copyright and Open Source

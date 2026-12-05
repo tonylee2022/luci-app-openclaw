@@ -41,7 +41,21 @@ oc_update_service() {
 	fi
 }
 oc_update_cli() {
-	if [ "$1" = --version ]; then echo "OpenClaw test-version"; return 0; fi
+	if [ "$1" = --version ]; then
+		event version
+		if [ -f "$OC_HOME/healthy" ]; then
+			case "$CASE_NAME" in
+				version-fail) return 1 ;;
+				rollback) echo "OpenClaw 2026.12.2 (old)"; return 0 ;;
+			esac
+		fi
+		if [ "$CASE_NAME" = current ] || [ -f "$OC_HOME/healthy" ]; then
+			echo "OpenClaw 2026.12.3 (new)"
+		else
+			echo "OpenClaw 2026.12.2 (old)"
+		fi
+		return 0
+	fi
 	event "cli $*"
 	if [ "$1" = plugins ]; then
 		[ "$*" = "plugins update --all" ] && [ "$(oc_update_running)" = no ] || return 99
@@ -52,7 +66,8 @@ oc_update_cli() {
 		if [ "$CASE_NAME" = preview-invalid ]; then echo "invalid";
 		elif [ "$CASE_NAME" = preview-skipped ]; then echo "{\"mode\":\"unknown\"}";
 		elif [ "$CASE_NAME" = preview-refused ]; then echo "{\"dryRun\":true,\"mode\":\"npm\",\"failures\":[{\"reason\":\"invalid-config\"}]}";
-		else echo "{\"dryRun\":true,\"mode\":\"npm\"}"; fi
+		elif [ "$CASE_NAME" = preview-no-version ]; then echo "{\"dryRun\":true,\"mode\":\"npm\"}";
+		else echo "{\"dryRun\":true,\"mode\":\"npm\",\"targetVersion\":\"2026.12.3\"}"; fi
 		return 0
 	fi
 	case "$CASE_NAME" in update-fail|update-cleanup-fail|unresolved|plugins-fail|plugins-unresolved) return 42 ;; signal) kill -TERM $$ ;; esac
@@ -71,7 +86,8 @@ oc_update_cleanup() {
 }
 oc_update_health() {
 	event health
-	[ "$CASE_NAME" != health-fail ] && [ "$CASE_NAME" != plugins-health-fail ]
+	[ "$CASE_NAME" != health-fail ] && [ "$CASE_NAME" != plugins-health-fail ] || return 1
+	touch "$OC_HOME/healthy"
 }
 trap oc_update_finish EXIT
 trap "exit 143" TERM
@@ -87,9 +103,22 @@ grep -q '^cli update --yes --no-restart --tag latest$' "$TEST_ROOT/success/event
 grep -q '^service start$' "$TEST_ROOT/success/events"
 grep -q '^health$' "$TEST_ROOT/success/events"
 grep -q '^ownership -hR openclaw:openclaw ' "$TEST_ROOT/success/events"
+grep -q '^Installed before update: OpenClaw 2026.12.2 (old)$' "$TEST_ROOT/success/log"
+grep -q '^Installed after update: OpenClaw 2026.12.3 (new)$' "$TEST_ROOT/success/log"
 # 清理在恢复和健康检查之后、释放操作锁之前，且不会改写升级结果。
-awk '/^health$/{healthy=1} /^cleanup$/{if(!healthy)exit 1; cleaned=1} /^unlock$/{if(!cleaned)exit 1}' "$TEST_ROOT/success/events"
+awk '
+/^health$/ { healthy = 1 }
+/^version$/ && healthy { verified = 1 }
+/^cleanup$/ { if (!verified) exit 1; cleaned = 1 }
+/^unlock$/ { if (!cleaned) exit 1 }
+' "$TEST_ROOT/success/events"
 grep -q '^Retained runtime cleanup: ' "$TEST_ROOT/success/log"
+run_case current 0
+run_case preview-no-version 0
+run_case rollback 1
+grep -q '^OpenClaw 2026.12.3 did not activate after Gateway recovery$' "$TEST_ROOT/rollback/log"
+run_case version-fail 1
+grep -q '^Failed to verify the OpenClaw version after the update$' "$TEST_ROOT/version-fail/log"
 run_case cleanup-fail 0
 run_case update-cleanup-fail 42
 grep -q '^service start$' "$TEST_ROOT/cleanup-fail/events"
@@ -125,6 +154,8 @@ END { if (!updated) exit 1 }
 ' "$TEST_ROOT/success/events"
 run_case stopped 0
 assert_no_event stopped '^service start$'
+grep -q '^OpenClaw CLI after update command: OpenClaw 2026.12.2 (old)$' "$TEST_ROOT/stopped/log"
+grep -q '^Gateway is stopped; any staged update activates on its next start$' "$TEST_ROOT/stopped/log"
 run_case stop-fail 1
 assert_no_event stop-fail '^cli update '
 run_case still-running 1
