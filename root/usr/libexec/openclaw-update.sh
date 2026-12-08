@@ -26,6 +26,41 @@ oc_update_receipt() {
 		"$OC_GLOBAL/lib/node_modules/openclaw" "$@"
 }
 
+oc_update_check_npm_owner() {
+	local marker release status
+	marker="$OC_GLOBAL/lib/node_modules/openclaw/.openclaw-launcher"
+	release="$OC_STATE_DIR/git-install/openclaw"
+	# 只检查原 npm 包通过官方启动器转发到活动发行版的安装。
+	[ -f "$marker" ] && [ -L "$release" ] && [ -d "$release" ] || return 0
+	[ -f "${release%/*}/openclaw-launcher.mjs" ] || return 0
+	[ "$(cat "$marker" 2>/dev/null)" = "${release%/*}/openclaw-launcher.mjs" ] || return 0
+
+	# 状态查询可以在 Gateway 运行时执行。无法确认时仍由原有官方预检决定。
+	status=$(timeout 60 "${OPENCLAW_UPDATE_CLI:-/usr/bin/openclaw}" update status --json 2>/dev/null) || return 0
+	if ! printf '%s' "$status" | "$NODE_BASE/bin/node" -e '
+const fs = require("node:fs");
+const path = require("node:path");
+try {
+  const update = JSON.parse(fs.readFileSync(0, "utf8")).update;
+  const slot = process.argv[1];
+  const release = fs.realpathSync(slot);
+  const releases = fs.realpathSync(path.join(path.dirname(slot), "releases"));
+  const unresolved = path.basename(release) === "openclaw" &&
+    path.dirname(path.dirname(release)) === releases &&
+    update?.installKind === "package" && update.packageManager === "unknown" &&
+    !update.error && typeof update.root === "string" &&
+    fs.realpathSync(update.root) === release;
+  process.exitCode = unresolved ? 0 : 1;
+} catch { process.exitCode = 1; }
+' "$release"; then
+		return 0
+	fi
+	echo "OpenClaw could not identify the npm installation behind the active release." >&2
+	echo "Back up OpenClaw state and follow the manual npm update procedure for the original prefix ($OC_GLOBAL). Stop and start the Gateway through procd." >&2
+	echo "https://docs.openclaw.ai/install/updating/update-methods#alternative-manual-npm-pnpm-or-bun" >&2
+	return 1
+}
+
 oc_update_preview() {
 	# 官方预演使用同一升级目标；拒绝或未知安装方式都不能进入包替换。
 	if [ "$#" -gt 0 ]; then
@@ -183,6 +218,7 @@ oc_update_run() {
 		oc_update_plugins
 		return $?
 	fi
+	oc_update_check_npm_owner || return 1
 	update_before=$(oc_update_cli --version) || return 1
 	echo "Installed before update: $update_before"
 	oc_update_stop || return 1

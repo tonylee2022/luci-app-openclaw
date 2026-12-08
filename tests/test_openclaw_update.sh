@@ -19,9 +19,25 @@ update_was_running=no
 update_restore_needed=no
 update_owns_lock=yes
 OC_HOME="$TEST_ROOT/$CASE_NAME"
+OC_GLOBAL="$OC_HOME/.npm-global"
+OC_STATE_DIR="$OC_HOME/.openclaw"
 NODE_BASE="$TEST_NODE_BASE"
 OPENCLAW_UPDATE_HEALTH_WAIT=0
 case "$CASE_NAME" in still-running|plugins-still-running) OPENCLAW_UPDATE_STOP_WAIT=0 ;; esac
+case "$CASE_NAME" in
+	npm-owner-*|plugins-forwarded)
+		npm_package="$OC_GLOBAL/lib/node_modules/openclaw"
+		release_dir="$OC_STATE_DIR/git-install"
+		mkdir -p "$npm_package" "$release_dir/releases/fixture/openclaw"
+		target="releases/fixture/openclaw"
+		[ "$CASE_NAME" != npm-owner-restored-package ] || target="$npm_package"
+		ln -s "$target" "$release_dir/openclaw"
+		touch "$release_dir/openclaw-launcher.mjs"
+		marker="$release_dir/openclaw-launcher.mjs"
+		[ "$CASE_NAME" != npm-owner-foreign-launcher ] || marker="$OC_HOME/other-launcher.mjs"
+		printf "%s\n" "$marker" > "$npm_package/.openclaw-launcher"
+		;;
+esac
 oc_update_running() {
 	case "$CASE_NAME" in stopped|plugins-stopped) echo no; return ;; esac
 	if [ -f "$OC_HOME/stopped" ]; then echo no; else echo yes; fi
@@ -57,6 +73,19 @@ oc_update_cli() {
 		return 0
 	fi
 	event "cli $*"
+	if [ "$*" = "update status --json" ]; then
+		[ "$(oc_update_running)" = yes ] || return 1
+		manager=unknown
+		root="$release_dir/openclaw"
+		case "$CASE_NAME" in
+			npm-owner-confirmed) manager=npm ;;
+			npm-owner-other-root) root="$OC_HOME" ;;
+			npm-owner-status-failed) return 1 ;;
+			npm-owner-invalid-status) echo "invalid"; return 0 ;;
+		esac
+		printf "{\"update\":{\"root\":\"%s\",\"installKind\":\"package\",\"packageManager\":\"%s\"}}\n" "$root" "$manager"
+		return 0
+	fi
 	if [ "$1" = plugins ]; then
 		[ "$*" = "plugins update --all" ] && [ "$(oc_update_running)" = no ] || return 99
 	fi
@@ -71,6 +100,11 @@ oc_update_cli() {
 		return 0
 	fi
 	case "$CASE_NAME" in update-fail|update-cleanup-fail|unresolved|plugins-fail|plugins-unresolved) return 42 ;; signal) kill -TERM $$ ;; esac
+}
+timeout() {
+	[ "$1" = 60 ] || return 99
+	shift 2
+	oc_update_cli "$@"
 }
 chown() { event "ownership $*"; }
 sleep() {
@@ -136,6 +170,26 @@ assert_no_event() {
 }
 
 assert_no_event preflight-fail '^(service |cli update |cleanup$)'
+assert_no_event success '^cli update status '
+run_case npm-owner-unknown 1
+grep -q '^cli update status --json$' "$TEST_ROOT/npm-owner-unknown/events"
+grep -q 'could not identify the npm installation behind the active release' "$TEST_ROOT/npm-owner-unknown/log"
+assert_no_event npm-owner-unknown '^(service |cli update --|ownership |cleanup$)'
+for owner_case in npm-owner-confirmed npm-owner-other-root npm-owner-restored-package npm-owner-status-failed npm-owner-invalid-status; do
+	run_case "$owner_case" 0
+	awk '
+/^cli update status --json$/ { checked = 1 }
+/^service stop$/ { if (!checked) exit 1; stopped = 1 }
+/^cli update --yes / { if (!stopped) exit 1; updated = 1 }
+END { if (!updated) exit 1 }
+' "$TEST_ROOT/$owner_case/events"
+done
+run_case npm-owner-foreign-launcher 0
+assert_no_event npm-owner-foreign-launcher '^cli update status '
+run_case plugins-forwarded 0 --plugins-only
+grep -q '^cli plugins update --all$' "$TEST_ROOT/plugins-forwarded/events"
+assert_no_event plugins-forwarded '^cli update status '
+
 for refused_preview in preview-fail preview-invalid preview-skipped preview-refused; do
 	run_case "$refused_preview" 1
 	grep -q '^service stop$' "$TEST_ROOT/$refused_preview/events"
