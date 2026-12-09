@@ -26,58 +26,34 @@ oc_update_receipt() {
 		"$OC_GLOBAL/lib/node_modules/openclaw" "$@"
 }
 
-oc_update_check_npm_owner() {
-	local marker release status
-	marker="$OC_GLOBAL/lib/node_modules/openclaw/.openclaw-launcher"
-	release="$OC_STATE_DIR/git-install/openclaw"
-	# 只检查原 npm 包通过官方启动器转发到活动发行版的安装。
-	[ -f "$marker" ] && [ -L "$release" ] && [ -d "$release" ] || return 0
-	[ -f "${release%/*}/openclaw-launcher.mjs" ] || return 0
-	[ "$(cat "$marker" 2>/dev/null)" = "${release%/*}/openclaw-launcher.mjs" ] || return 0
-
-	# 状态查询可以在 Gateway 运行时执行。无法确认时仍由原有官方预检决定。
-	status=$(timeout 60 "${OPENCLAW_UPDATE_CLI:-/usr/bin/openclaw}" update status --json 2>/dev/null) || return 0
-	if ! printf '%s' "$status" | "$NODE_BASE/bin/node" -e '
+oc_update_parse_result() {
+	# 发行版更新与 npm 原地替换的预演走不同路径，目标由本次官方运行记录提供。
+	"$NODE_BASE/bin/node" -e '
 const fs = require("node:fs");
-const path = require("node:path");
+const version = /^[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*$/;
 try {
-  const update = JSON.parse(fs.readFileSync(0, "utf8")).update;
-  const slot = process.argv[1];
-  const release = fs.realpathSync(slot);
-  const releases = fs.realpathSync(path.join(path.dirname(slot), "releases"));
-  const unresolved = path.basename(release) === "openclaw" &&
-    path.dirname(path.dirname(release)) === releases &&
-    update?.installKind === "package" && update.packageManager === "unknown" &&
-    !update.error && typeof update.root === "string" &&
-    fs.realpathSync(update.root) === release;
-  process.exitCode = unresolved ? 0 : 1;
-} catch { process.exitCode = 1; }
-' "$release"; then
-		return 0
-	fi
-	echo "OpenClaw could not identify the npm installation behind the active release." >&2
-	echo "Back up OpenClaw state and follow the manual npm update procedure for the original prefix ($OC_GLOBAL). Stop and start the Gateway through procd." >&2
-	echo "https://docs.openclaw.ai/install/updating/update-methods#alternative-manual-npm-pnpm-or-bun" >&2
-	return 1
-}
-
-oc_update_preview() {
-	# 官方预演使用同一升级目标；拒绝或未知安装方式都不能进入包替换。
-	if [ "$#" -gt 0 ]; then
-		update_preview_json=$(oc_update_cli update --dry-run --no-restart --json --tag "$1") || return 1
-	else
-		update_preview_json=$(oc_update_cli update --dry-run --no-restart --json) || return 1
-	fi
-	printf '%s' "$update_preview_json" | "$NODE_BASE/bin/node" -e '
-let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{
-try {
- const d=JSON.parse(s);
- if(d.dryRun!==true || !["npm","pnpm","bun"].includes(d.mode) ||
-    ("failures" in d && (!Array.isArray(d.failures) || d.failures.length>0)))process.exitCode=1;
- else if(typeof d.targetVersion==="string" && /^[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*$/.test(d.targetVersion))
-   console.log(d.targetVersion);
-}catch { process.exitCode=1; }
-});'
+  const run = JSON.parse(fs.readFileSync(0, "utf8"));
+  if (typeof run.runId !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(run.runId)) {
+    throw new Error("missing valid run ID");
+  }
+  const pending = run.status === "running" && run.phase === "activating";
+  const current = run.status === "skipped" && run.phase === "finished" && run.reason === "already-current";
+  const completed = run.status === "succeeded" && run.phase === "finished";
+  if (!pending && !current && !completed) {
+    const reason = typeof run.reason === "string" && /^[a-z0-9-]{1,80}$/.test(run.reason)
+      ? " (" + run.reason + ")" : "";
+    throw new Error("official updater did not prepare or complete a release" + reason);
+  }
+  const target = current ? run.target?.version : run.after?.version;
+  if (typeof target !== "string" || !version.test(target) ||
+      (current && run.before?.version !== target)) {
+    throw new Error("missing or inconsistent target version");
+  }
+  console.log(run.runId, pending ? "pending" : current ? "current" : "completed", target);
+} catch (error) {
+  console.error(error instanceof SyntaxError ? "Invalid official update JSON" : error.message);
+  process.exitCode = 1;
+}'
 }
 
 oc_update_health() {
@@ -127,25 +103,72 @@ oc_update_cleanup() {
 	return 0
 }
 
+oc_update_confirm_activation() {
+	local activation_deadline activation_json activation_rc
+	activation_deadline=$(( $(date +%s) + ${OPENCLAW_UPDATE_ACTIVATION_WAIT:-180} ))
+	while :; do
+		if activation_json=$(timeout 45 "${OPENCLAW_UPDATE_CLI:-/usr/bin/openclaw}" update status --json 2>/dev/null); then
+			# 只接受本次升级的记录，健康的旧版或以前成功的记录不能证明本次激活。
+			activation_rc=0
+			printf '%s' "$activation_json" | "$NODE_BASE/bin/node" -e '
+const fs = require("node:fs");
+const [runId, target, expected] = process.argv.slice(1);
+try {
+  const status = JSON.parse(fs.readFileSync(0, "utf8"));
+  const run = status.lastRun;
+  const release = status.releaseStatus;
+  const trial = release?.trial;
+  const matchingTrial = trial?.runId === runId;
+  if ((matchingTrial && trial.phase === "rolled-back") ||
+      (run?.runId === runId && run.status === "rolled-back")) {
+    console.error("Official OpenClaw update " + runId + " rolled back");
+    process.exitCode = 1;
+  } else if (run?.runId === runId && ["failed", "skipped"].includes(run.status)) {
+    process.exitCode = 1;
+  } else if (run?.runId !== runId || run.status !== "succeeded" || run.phase !== "finished") {
+    process.exitCode = 2;
+  } else if (run.after?.version && run.after.version !== target) {
+    process.exitCode = 1;
+  } else {
+    const committed = matchingTrial && trial.phase === "committed" &&
+      trial.outcome?.status === "succeeded" && trial.version === target &&
+      release.selectedRelease?.version === target;
+    process.exitCode = run.after?.version === target && release?.cli?.version === target &&
+      (expected !== "pending" || committed) ? 0 : 2;
+  }
+} catch { process.exitCode = 2; }
+' "$update_run_id" "$update_target_version" "$update_result_kind" || activation_rc=$?
+			case "$activation_rc" in
+				0) return 0 ;;
+				1) break ;;
+			esac
+		fi
+		[ "$(date +%s)" -lt "$activation_deadline" ] || break
+		sleep 3
+	done
+	return 1
+}
+
 oc_update_report_version() {
 	local update_after update_after_version
+	if [ "$update_was_running" = no ] && [ "$update_result_kind" = pending ]; then
+		echo "OpenClaw $update_target_version is prepared; it activates the next time the Gateway starts"
+		return 0
+	fi
+	if [ "$update_result_kind" != current ] && ! oc_update_confirm_activation; then
+		echo "OpenClaw $update_target_version did not activate for update $update_run_id" >&2
+		return 1
+	fi
 	update_after=$(oc_update_cli --version) || {
 		echo "Failed to verify the OpenClaw version after the update" >&2
 		return 1
 	}
 	update_after_version=$(printf '%s\n' "$update_after" | awk '/^OpenClaw / { print $2; exit }')
-	if [ "$update_was_running" = no ]; then
-		echo "OpenClaw CLI after update command: $update_after"
-		echo "Gateway is stopped; any staged update activates on its next start"
-		return 0
-	fi
-	echo "Installed after update: $update_after"
-	# 上游可回退到先前版本并恢复健康，不能据此判定新版本已激活。
-	if [ -n "$update_target_version" ] && [ "$update_after" = "$update_before" ] &&
-	   [ "$update_after_version" != "$update_target_version" ]; then
-		echo "OpenClaw $update_target_version did not activate after Gateway recovery" >&2
+	if [ "$update_after_version" != "$update_target_version" ]; then
+		echo "Expected OpenClaw $update_target_version after update $update_run_id; found $update_after" >&2
 		return 1
 	fi
+	echo "Installed after update: $update_after"
 }
 
 oc_update_finish() {
@@ -206,6 +229,7 @@ oc_update_plugins() {
 }
 
 oc_update_run() {
+	local update_json update_details
 	update_was_running=$(oc_update_running) || return 1
 	case "$update_was_running" in yes|no) ;; *) return 1 ;; esac
 	# 在停服前拒绝未完成或无法确认的回执，减少无效停机。
@@ -218,29 +242,32 @@ oc_update_run() {
 		oc_update_plugins
 		return $?
 	fi
-	oc_update_check_npm_owner || return 1
 	update_before=$(oc_update_cli --version) || return 1
 	echo "Installed before update: $update_before"
 	oc_update_stop || return 1
-	echo "Running official update preflight after Gateway shutdown..."
-	if ! update_target_version=$(oc_update_preview "$@"); then
-		echo "Official update preflight failed; package update was not started" >&2
-		return 1
-	fi
-	echo "Official update preflight passed"
 	# 历史备份可能含失效软链接；修正链接本身，避免越过运行目录修改目标。
 	chown -hR openclaw:openclaw "$OC_HOME" || return 1
 	update_attempted=yes
+	echo "Running official OpenClaw update..."
+	update_rc=0
 	if [ "$#" -gt 0 ]; then
-		oc_update_cli update --yes --no-restart --tag "$1"
+		update_json=$(oc_update_cli update --yes --no-restart --json --tag "$1") || update_rc=$?
 	else
-		oc_update_cli update --yes --no-restart
+		update_json=$(oc_update_cli update --yes --no-restart --json) || update_rc=$?
 	fi
-	update_rc=$?
+	update_details=$(printf '%s' "$update_json" | oc_update_parse_result) || {
+		echo "Failed to read a successful OpenClaw update result (CLI exit $update_rc)" >&2
+		[ "$update_rc" -ne 0 ] || update_rc=1
+		return "$update_rc"
+	}
 	if [ "$update_rc" -ne 0 ]; then
-		echo "OpenClaw update failed (exit $update_rc); service recovery does not imply upgrade success" >&2
+		echo "OpenClaw update failed (exit $update_rc); inspect the official update report" >&2
 		return "$update_rc"
 	fi
+	read -r update_run_id update_result_kind update_target_version <<EOF
+$update_details
+EOF
+	echo "Official OpenClaw update $update_run_id selected version $update_target_version"
 	update_package_ready=yes
 }
 

@@ -10,6 +10,13 @@ run_case() {
 	case_dir="$TEST_ROOT/$1"
 	mkdir "$case_dir"
 	case_rc=0
+	if [ "$1" = forwarded ]; then
+		set --
+	elif [ "$#" -ge 3 ]; then
+		shift 2
+	else
+		set -- latest
+	fi
 	sh -c '
 OPENCLAW_UPDATE_LIBRARY_ONLY=1
 . ./root/usr/libexec/openclaw-update.sh
@@ -23,19 +30,19 @@ OC_GLOBAL="$OC_HOME/.npm-global"
 OC_STATE_DIR="$OC_HOME/.openclaw"
 NODE_BASE="$TEST_NODE_BASE"
 OPENCLAW_UPDATE_HEALTH_WAIT=0
+OPENCLAW_UPDATE_ACTIVATION_WAIT=0
+run_id=11111111-1111-4111-8111-111111111111
 case "$CASE_NAME" in still-running|plugins-still-running) OPENCLAW_UPDATE_STOP_WAIT=0 ;; esac
+[ "$CASE_NAME" != activation-retry ] || OPENCLAW_UPDATE_ACTIVATION_WAIT=10
 case "$CASE_NAME" in
-	npm-owner-*|plugins-forwarded)
+	forwarded|plugins-forwarded)
 		npm_package="$OC_GLOBAL/lib/node_modules/openclaw"
 		release_dir="$OC_STATE_DIR/git-install"
 		mkdir -p "$npm_package" "$release_dir/releases/fixture/openclaw"
-		target="releases/fixture/openclaw"
-		[ "$CASE_NAME" != npm-owner-restored-package ] || target="$npm_package"
-		ln -s "$target" "$release_dir/openclaw"
+		ln -s releases/fixture/openclaw "$release_dir/openclaw"
 		touch "$release_dir/openclaw-launcher.mjs"
-		marker="$release_dir/openclaw-launcher.mjs"
-		[ "$CASE_NAME" != npm-owner-foreign-launcher ] || marker="$OC_HOME/other-launcher.mjs"
-		printf "%s\n" "$marker" > "$npm_package/.openclaw-launcher"
+		printf "%s\n" "$release_dir/openclaw-launcher.mjs" > "$npm_package/.openclaw-launcher"
+		printf "{\"version\":\"2026.12.1\"}\n" > "$npm_package/package.json"
 		;;
 esac
 oc_update_running() {
@@ -62,7 +69,7 @@ oc_update_cli() {
 		if [ -f "$OC_HOME/healthy" ]; then
 			case "$CASE_NAME" in
 				version-fail) return 1 ;;
-				rollback) echo "OpenClaw 2026.12.2 (old)"; return 0 ;;
+				cli-mismatch) echo "OpenClaw 2026.12.4 (other)"; return 0 ;;
 			esac
 		fi
 		if [ "$CASE_NAME" = current ] || [ -f "$OC_HOME/healthy" ]; then
@@ -74,35 +81,53 @@ oc_update_cli() {
 	fi
 	event "cli $*"
 	if [ "$*" = "update status --json" ]; then
-		[ "$(oc_update_running)" = yes ] || return 1
-		manager=unknown
-		root="$release_dir/openclaw"
+		[ -f "$OC_HOME/healthy" ] || return 99
+		status=succeeded
+		phase=committed
+		version=2026.12.3
 		case "$CASE_NAME" in
-			npm-owner-confirmed) manager=npm ;;
-			npm-owner-other-root) root="$OC_HOME" ;;
-			npm-owner-status-failed) return 1 ;;
-			npm-owner-invalid-status) echo "invalid"; return 0 ;;
+			rollback) status=rolled-back; phase=rolled-back; version=2026.12.2 ;;
+			wrong-run) run_id=22222222-2222-4222-8222-222222222222 ;;
+			wrong-target) version=2026.12.4 ;;
+			uncommitted) phase=trial ;;
+			activation-retry)
+				if [ ! -f "$OC_HOME/status-seen" ]; then
+					touch "$OC_HOME/status-seen"
+					phase=trial
+				fi
+				;;
+			activation-status-fail) return 1 ;;
 		esac
-		printf "{\"update\":{\"root\":\"%s\",\"installKind\":\"package\",\"packageManager\":\"%s\"}}\n" "$root" "$manager"
+		printf "{\"update\":{\"installKind\":\"package\",\"packageManager\":\"unknown\"},\"lastRun\":{\"runId\":\"%s\",\"phase\":\"finished\",\"status\":\"%s\",\"after\":{\"version\":\"%s\"}},\"releaseStatus\":{\"cli\":{\"version\":\"%s\"},\"selectedRelease\":{\"version\":\"%s\"},\"trial\":{\"runId\":\"%s\",\"phase\":\"%s\",\"version\":\"%s\",\"outcome\":{\"status\":\"%s\"}}}}\n" \
+			"$run_id" "$status" "$version" "$version" "$version" "$run_id" "$phase" "$version" "$status"
 		return 0
 	fi
 	if [ "$1" = plugins ]; then
 		[ "$*" = "plugins update --all" ] && [ "$(oc_update_running)" = no ] || return 99
-	fi
-	if [ "${2:-}" = --dry-run ]; then
-		[ "$(oc_update_running)" = no ] || return 1
-		[ "$CASE_NAME" != preview-fail ] || return 1
-		if [ "$CASE_NAME" = preview-invalid ]; then echo "invalid";
-		elif [ "$CASE_NAME" = preview-skipped ]; then echo "{\"mode\":\"unknown\"}";
-		elif [ "$CASE_NAME" = preview-refused ]; then echo "{\"dryRun\":true,\"mode\":\"npm\",\"failures\":[{\"reason\":\"invalid-config\"}]}";
-		elif [ "$CASE_NAME" = preview-no-version ]; then echo "{\"dryRun\":true,\"mode\":\"npm\"}";
-		else echo "{\"dryRun\":true,\"mode\":\"npm\",\"targetVersion\":\"2026.12.3\"}"; fi
+		case "$CASE_NAME" in plugins-fail|plugins-unresolved) return 42 ;; esac
 		return 0
 	fi
-	case "$CASE_NAME" in update-fail|update-cleanup-fail|unresolved|plugins-fail|plugins-unresolved) return 42 ;; signal) kill -TERM $$ ;; esac
+	[ "$1 $2 $3 $4" = "update --yes --no-restart --json" ] && [ "$(oc_update_running)" = no ] || return 99
+	case "$CASE_NAME" in
+		update-fail|update-cleanup-fail|unresolved) return 42 ;;
+		signal) kill -TERM $$ ;;
+		current)
+			printf "{\"runId\":\"%s\",\"status\":\"skipped\",\"phase\":\"finished\",\"reason\":\"already-current\",\"before\":{\"version\":\"2026.12.3\"},\"target\":{\"version\":\"2026.12.3\"}}\n" "$run_id"
+			;;
+		invalid-result) echo "invalid" ;;
+		skipped-result)
+			printf "{\"runId\":\"%s\",\"status\":\"skipped\",\"phase\":\"finished\",\"reason\":\"installation-unclassified\"}\n" "$run_id"
+			;;
+		missing-target)
+			printf "{\"runId\":\"%s\",\"status\":\"running\",\"phase\":\"activating\"}\n" "$run_id"
+			;;
+		*)
+			printf "{\"runId\":\"%s\",\"status\":\"running\",\"phase\":\"activating\",\"after\":{\"version\":\"2026.12.3\"}}\n" "$run_id"
+			;;
+	esac
 }
 timeout() {
-	[ "$1" = 60 ] || return 99
+	[ "$1" = 45 ] || return 99
 	shift 2
 	oc_update_cli "$@"
 }
@@ -127,13 +152,13 @@ trap oc_update_finish EXIT
 trap "exit 143" TERM
 oc_update_run "$@"
 exit $?
-' sh "${3:-latest}" > "$case_dir/log" 2>&1 || case_rc=$?
-	[ "$case_rc" = "$2" ] || { cat "$case_dir/log"; echo "FAIL: $1 exited $case_rc, expected $2"; exit 1; }
-	grep -q '^unlock$' "$case_dir/events" || { echo "FAIL: lock not released for $1"; exit 1; }
+' sh "$@" > "$case_dir/log" 2>&1 || case_rc=$?
+	[ "$case_rc" = "$EXPECTED_RC" ] || { cat "$case_dir/log"; echo "FAIL: $CASE_NAME exited $case_rc, expected $EXPECTED_RC"; exit 1; }
+	grep -q '^unlock$' "$case_dir/events" || { echo "FAIL: lock not released for $CASE_NAME"; exit 1; }
 }
 
 run_case success 0
-grep -q '^cli update --yes --no-restart --tag latest$' "$TEST_ROOT/success/events"
+grep -q '^cli update --yes --no-restart --json --tag latest$' "$TEST_ROOT/success/events"
 grep -q '^service start$' "$TEST_ROOT/success/events"
 grep -q '^health$' "$TEST_ROOT/success/events"
 grep -q '^ownership -hR openclaw:openclaw ' "$TEST_ROOT/success/events"
@@ -148,17 +173,19 @@ awk '
 ' "$TEST_ROOT/success/events"
 grep -q '^Retained runtime cleanup: ' "$TEST_ROOT/success/log"
 run_case current 0
-run_case preview-no-version 0
 run_case rollback 1
-grep -q '^OpenClaw 2026.12.3 did not activate after Gateway recovery$' "$TEST_ROOT/rollback/log"
+grep -q '^Official OpenClaw update .* rolled back$' "$TEST_ROOT/rollback/log"
+grep -q '^OpenClaw 2026.12.3 did not activate for update ' "$TEST_ROOT/rollback/log"
 run_case version-fail 1
 grep -q '^Failed to verify the OpenClaw version after the update$' "$TEST_ROOT/version-fail/log"
+run_case cli-mismatch 1
+grep -q 'found OpenClaw 2026.12.4' "$TEST_ROOT/cli-mismatch/log"
 run_case cleanup-fail 0
 run_case update-cleanup-fail 42
 grep -q '^service start$' "$TEST_ROOT/cleanup-fail/events"
 run_case update-fail 42
 grep -q '^service start$' "$TEST_ROOT/update-fail/events"
-grep -q 'service recovery does not imply upgrade success' "$TEST_ROOT/update-fail/log"
+grep -q 'CLI exit 42' "$TEST_ROOT/update-fail/log"
 run_case health-fail 1
 run_case preflight-fail 1
 
@@ -170,46 +197,43 @@ assert_no_event() {
 }
 
 assert_no_event preflight-fail '^(service |cli update |cleanup$)'
-assert_no_event success '^cli update status '
-run_case npm-owner-unknown 1
-grep -q '^cli update status --json$' "$TEST_ROOT/npm-owner-unknown/events"
-grep -q 'could not identify the npm installation behind the active release' "$TEST_ROOT/npm-owner-unknown/log"
-assert_no_event npm-owner-unknown '^(service |cli update --|ownership |cleanup$)'
-for owner_case in npm-owner-confirmed npm-owner-other-root npm-owner-restored-package npm-owner-status-failed npm-owner-invalid-status; do
-	run_case "$owner_case" 0
-	awk '
-/^cli update status --json$/ { checked = 1 }
-/^service stop$/ { if (!checked) exit 1; stopped = 1 }
-/^cli update --yes / { if (!stopped) exit 1; updated = 1 }
-END { if (!updated) exit 1 }
-' "$TEST_ROOT/$owner_case/events"
-done
-run_case npm-owner-foreign-launcher 0
-assert_no_event npm-owner-foreign-launcher '^cli update status '
+assert_no_event current '^cli update status '
+# 转发入口的版本落后且官方状态不识别 npm，仍可通过 LuCI 无参数路径完成升级。
+run_case forwarded 0
+grep -q '^cli update --yes --no-restart --json$' "$TEST_ROOT/forwarded/events"
+grep -Fq '"version":"2026.12.1"' "$TEST_ROOT/forwarded/.npm-global/lib/node_modules/openclaw/package.json"
 run_case plugins-forwarded 0 --plugins-only
 grep -q '^cli plugins update --all$' "$TEST_ROOT/plugins-forwarded/events"
 assert_no_event plugins-forwarded '^cli update status '
 
-for refused_preview in preview-fail preview-invalid preview-skipped preview-refused; do
-	run_case "$refused_preview" 1
-	grep -q '^service stop$' "$TEST_ROOT/$refused_preview/events"
-	grep -q '^service start$' "$TEST_ROOT/$refused_preview/events"
-	grep -q '^health$' "$TEST_ROOT/$refused_preview/events"
-	grep -q 'Official update preflight failed' "$TEST_ROOT/$refused_preview/log"
-	assert_no_event "$refused_preview" '^(cli update --yes|ownership |cleanup$)'
+for refused_result in invalid-result skipped-result missing-target; do
+	run_case "$refused_result" 1
+	grep -q '^service start$' "$TEST_ROOT/$refused_result/events"
+	grep -q '^health$' "$TEST_ROOT/$refused_result/events"
+	grep -q 'Failed to read a successful OpenClaw update result' "$TEST_ROOT/$refused_result/log"
+	assert_no_event "$refused_result" '^cli update status '
 done
-grep -q '^cli update --dry-run --no-restart --json --tag latest$' "$TEST_ROOT/success/events"
-# 先由 procd 停服，再通过官方预演，最后才执行正式升级。
-awk '
+for activation_failure in wrong-run wrong-target uncommitted activation-status-fail; do
+	run_case "$activation_failure" 1
+	grep -q '^Gateway recovery: healthy$' "$TEST_ROOT/$activation_failure/log"
+	grep -q '^OpenClaw 2026.12.3 did not activate for update ' "$TEST_ROOT/$activation_failure/log"
+done
+run_case activation-retry 0
+[ "$(grep -c '^cli update status --json$' "$TEST_ROOT/activation-retry/events")" -eq 2 ]
+# 先确认停服，再交给官方更新器；恢复后按本次运行确认激活。
+for core_case in success forwarded; do
+	assert_no_event "$core_case" '^cli update --dry-run '
+	awk '
 /^service stop$/ { stopped = 1 }
-/^cli update --dry-run / { if (!stopped) exit 1; previewed = 1 }
-/^cli update --yes / { if (!previewed) exit 1; updated = 1 }
-END { if (!updated) exit 1 }
-' "$TEST_ROOT/success/events"
+/^cli update --yes / { if (!stopped) exit 1; updated = 1 }
+/^health$/ { if (!updated) exit 1; healthy = 1 }
+/^cli update status --json$/ { if (!healthy) exit 1; verified = 1 }
+END { if (!verified) exit 1 }
+' "$TEST_ROOT/$core_case/events"
+done
 run_case stopped 0
-assert_no_event stopped '^service start$'
-grep -q '^OpenClaw CLI after update command: OpenClaw 2026.12.2 (old)$' "$TEST_ROOT/stopped/log"
-grep -q '^Gateway is stopped; any staged update activates on its next start$' "$TEST_ROOT/stopped/log"
+assert_no_event stopped '^(service start$|cli update status )'
+grep -q '^OpenClaw 2026.12.3 is prepared; it activates the next time the Gateway starts$' "$TEST_ROOT/stopped/log"
 run_case stop-fail 1
 assert_no_event stop-fail '^cli update '
 run_case still-running 1
